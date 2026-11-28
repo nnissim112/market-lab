@@ -118,6 +118,8 @@ def find_entry(sym, kind, mtf, ttf, style, st):
             if not retest:
                 continue
             entry, stop = float(last["close"]), float(sweep_low) * 0.999
+            if entry < z["bottom"]:      # 27.11: price still below the zone = zone broke/burnt, not a manipulation -> delete
+                continue
             lows, highs = smc.swings(macro)
             targets = sorted(macro["high"].iloc[i] for i in highs if macro["high"].iloc[i] > entry)
             target = next((t for t in targets if (t - entry) >= MIN_RR * (entry - stop)), None)
@@ -156,6 +158,8 @@ def find_entry(sym, kind, mtf, ttf, style, st):
             if not (last["high"] >= f["bottom"] and last["close"] < f["top"]):
                 continue
             entry, stop = float(last["close"]), float(sweep_high) * 1.001
+            if entry > z["top"]:         # 27.11: mirror, price still above the zone = burnt zone
+                continue
             lows, highs = smc.swings(macro)
             targets = sorted((macro["low"].iloc[i] for i in lows if macro["low"].iloc[i] < entry), reverse=True)
             target = next((t for t in targets if (entry - t) >= MIN_RR * (stop - entry)), None)
