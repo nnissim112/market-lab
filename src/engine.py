@@ -32,6 +32,12 @@ def ny_session(t=None):
     return t.weekday() < 5 and 14 * 60 + 30 <= m < 21 * 60
 
 
+def session_end(t):
+    """End of the NY session (21:00 UTC) on the day the scalp was opened."""
+    e = t.normalize() + pd.Timedelta(hours=21)
+    return e if t < e else e + pd.Timedelta(days=1)
+
+
 def load():
     p = f"{ROOT}/state.json"
     if os.path.exists(p):
@@ -185,12 +191,15 @@ def open_trade(st, setup):
 def manage(st):
     for name, acc in st["accounts"].items():
         for sym, t in list(acc["open"].items()):
-            df = candles(sym, t["kind"], "5m", 50)
+            df = candles(sym, t["kind"], "5m", 300)   # 4.12: was 50 bars (~4h) and missed stop/target hits between runs
             if df.empty:
                 continue
             df = df[df.index > pd.Timestamp(t["opened"])]
             exit_px, why = None, None
-            for _, b in df.iterrows():
+            flat_at = session_end(pd.Timestamp(t["opened"])) if t.get("style") == "scalp" else None
+            for ts, b in df.iterrows():
+                if flat_at is not None and ts >= flat_at:   # 4.12: scalp = day trade, flat at NY close (TPT: no overnight)
+                    exit_px, why = float(b["open"]), "session_close"; break
                 if t["side"] == "long":
                     if b["low"] <= t["stop"]: exit_px, why = t["stop"], "stop"; break
                     if b["high"] >= t["target"]: exit_px, why = t["target"], "target"; break
