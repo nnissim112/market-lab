@@ -11,6 +11,7 @@ START_EQUITY = 5000.0
 MIN_RR = 2.0
 FEES = {"crypto": 0.00055, "stock": 0.0002, "future": 0.0001}   # per side, APPROX
 MAX_LEV = {"crypto": 10, "stock": 1, "future": 20}
+MAX_SCALP_PER_DAY = 2   # 6.12: max 2 scalp entries per contract per NY day (NQ and ES counted separately)
 UNIVERSE = [
     # symbol, kind, macro tf, timing tf, style
     ("BTC-USD", "crypto", "1d", "15m", "swing"),
@@ -36,6 +37,12 @@ def session_end(t):
     """End of the NY session (21:00 UTC) on the day the scalp was opened."""
     e = t.normalize() + pd.Timedelta(hours=21)
     return e if t < e else e + pd.Timedelta(days=1)
+
+
+def scalp_count(st, sym, t=None):
+    """Scalp entries already taken today (NY session date, UTC) for this contract."""
+    day = (t or now()).strftime("%Y-%m-%d")
+    return st.get("scalp_entries", {}).get(day, {}).get(sym, 0)
 
 
 def load():
@@ -178,6 +185,13 @@ def find_entry(sym, kind, mtf, ttf, style, st):
 
 def open_trade(st, setup):
     st.setdefault("used_zones", []).append(setup["zone"]["key"])
+    if setup.get("style") == "scalp":
+        day = now().strftime("%Y-%m-%d")
+        se = st.setdefault("scalp_entries", {})
+        for k in [k for k in se if k != day]:
+            del se[k]   # keep only today
+        se.setdefault(day, {})
+        se[day][setup["symbol"]] = se[day].get(setup["symbol"], 0) + 1
     for name, base in ACCOUNTS.items():
         acc = st["accounts"][name]
         if setup["symbol"] in acc["open"]:
@@ -226,6 +240,8 @@ def run(minutes=355, every=300, styles=("swing", "scalp")):
                 continue
             if style == "scalp" and not ny_session():
                 continue   # GitHub cron can start hours late; scalp only inside the NY session
+            if style == "scalp" and scalp_count(st, sym) >= MAX_SCALP_PER_DAY:
+                continue   # 6.12: daily cap per contract
             if all(sym in a["open"] for a in st["accounts"].values()):
                 continue
             try:
