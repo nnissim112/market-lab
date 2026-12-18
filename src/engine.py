@@ -12,6 +12,7 @@ MIN_RR = 2.0
 FEES = {"crypto": 0.00055, "stock": 0.0002, "future": 0.0001}   # per side, APPROX
 MAX_LEV = {"crypto": 10, "stock": 1, "future": 20}
 MAX_SCALP_PER_DAY = 2   # 6.12: max 2 scalp entries per contract per NY day (NQ and ES counted separately)
+STOP_AFTER_SCALP_LOSS = True   # 18.12: after a losing scalp on a contract, no more scalps on it that NY day
 UNIVERSE = [
     # symbol, kind, macro tf, timing tf, style
     ("BTC-USD", "crypto", "1d", "15m", "swing"),
@@ -43,6 +44,12 @@ def scalp_count(st, sym, t=None):
     """Scalp entries already taken today (NY session date, UTC) for this contract."""
     day = (t or now()).strftime("%Y-%m-%d")
     return st.get("scalp_entries", {}).get(day, {}).get(sym, 0)
+
+
+def scalp_lost_today(st, sym, t=None):
+    """18.12: True if a scalp on this contract already lost today (two NQ stops on 17.12, the second one 45 min after the first)."""
+    day = (t or now()).strftime("%Y-%m-%d")
+    return sym in st.get("scalp_lost", {}).get(day, [])
 
 
 def load():
@@ -228,6 +235,13 @@ def manage(st):
             acc["equity"] = round(acc["equity"] + pnl, 2)
             st["trades"].append({**t, "closed": str(now()), "exit": exit_px, "result": why,
                                  "pnl": round(pnl, 2), "fees": round(fee, 2), "equity_after": acc["equity"]})
+            if t.get("style") == "scalp" and pnl < 0:
+                day = pd.Timestamp(t["opened"]).strftime("%Y-%m-%d")
+                sl = st.setdefault("scalp_lost", {})
+                for k in [k for k in sl if k != day]:
+                    del sl[k]   # keep only the current day
+                if sym not in sl.setdefault(day, []):
+                    sl[day].append(sym)
             del acc["open"][sym]
 
 def run(minutes=355, every=300, styles=("swing", "scalp")):
@@ -242,6 +256,8 @@ def run(minutes=355, every=300, styles=("swing", "scalp")):
                 continue   # GitHub cron can start hours late; scalp only inside the NY session
             if style == "scalp" and scalp_count(st, sym) >= MAX_SCALP_PER_DAY:
                 continue   # 6.12: daily cap per contract
+            if style == "scalp" and STOP_AFTER_SCALP_LOSS and scalp_lost_today(st, sym):
+                continue   # 18.12: done for today on this contract after a losing scalp
             if all(sym in a["open"] for a in st["accounts"].values()):
                 continue
             try:
