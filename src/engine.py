@@ -13,6 +13,7 @@ FEES = {"crypto": 0.00055, "stock": 0.0002, "future": 0.0001}   # per side, APPR
 MAX_LEV = {"crypto": 10, "stock": 1, "future": 20}
 MAX_SCALP_PER_DAY = 2   # 6.12: max 2 scalp entries per contract per NY day (NQ and ES counted separately)
 STOP_AFTER_SCALP_LOSS = True   # 18.12: after a losing scalp on a contract, no more scalps on it that NY day
+MIN_STOP_ATR = float(os.environ.get("MIN_STOP_ATR", "1.0"))   # 25.12: scalp stop at least 1 x ATR(14) of the 1h chart (NQ stops of ~90 pts hit in 15-45 min on 17.12)
 UNIVERSE = [
     # symbol, kind, macro tf, timing tf, style
     ("BTC-USD", "crypto", "1d", "15m", "swing"),
@@ -70,6 +71,21 @@ def quality(z, trigger):
     if not (z.get("liquidity_above") or z.get("liquidity_below")):
         q -= 0.2
     return max(q, 0.5)
+
+def atr(df, n=14):
+    pc = df["close"].shift()
+    tr = pd.concat([df["high"] - df["low"], (df["high"] - pc).abs(), (df["low"] - pc).abs()], axis=1).max(axis=1)
+    return float(tr.tail(n).mean())
+
+
+def min_stop(style, macro, entry, stop, side):
+    """25.12: a structural stop that is too tight only inflates the size; scalps get at least MIN_STOP_ATR x ATR.
+    Risk in $ stays the same (size() shrinks the position); the target must still give >= 1:2 from the wider stop."""
+    if style != "scalp" or MIN_STOP_ATR <= 0:
+        return stop
+    a = atr(macro) * MIN_STOP_ATR
+    return min(stop, entry - a) if side == "long" else max(stop, entry + a)
+
 
 def size(equity, risk_pct, entry, stop, kind):
     """מחשבון המינוף: position = risk$ / stop%; leverage = position / cost (smallest possible)."""
@@ -138,6 +154,7 @@ def find_entry(sym, kind, mtf, ttf, style, st):
             if not retest:
                 continue
             entry, stop = float(last["close"]), float(sweep_low) * 0.999
+            stop = min_stop(style, macro, entry, stop, "long")
             if entry < z["bottom"]:      # 27.11: price still below the zone = zone broke/burnt, not a manipulation -> delete
                 continue
             lows, highs = smc.swings(macro)
@@ -178,6 +195,7 @@ def find_entry(sym, kind, mtf, ttf, style, st):
             if not (last["high"] >= f["bottom"] and last["close"] < f["top"]):
                 continue
             entry, stop = float(last["close"]), float(sweep_high) * 1.001
+            stop = min_stop(style, macro, entry, stop, "short")
             if entry > z["top"]:         # 27.11: mirror, price still above the zone = burnt zone
                 continue
             lows, highs = smc.swings(macro)
