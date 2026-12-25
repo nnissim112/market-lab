@@ -13,7 +13,7 @@ FEES = {"crypto": 0.00055, "stock": 0.0002, "future": 0.0001}   # per side, APPR
 MAX_LEV = {"crypto": 10, "stock": 1, "future": 20}
 MAX_SCALP_PER_DAY = 2   # 6.12: max 2 scalp entries per contract per NY day (NQ and ES counted separately)
 STOP_AFTER_SCALP_LOSS = True   # 18.12: after a losing scalp on a contract, no more scalps on it that NY day
-MIN_STOP_ATR = float(os.environ.get("MIN_STOP_ATR", "1.0"))   # 25.12: scalp stop at least 1 x ATR(14) of the 1h chart (NQ stops of ~90 pts hit in 15-45 min on 17.12)
+MIN_STOP_ATR = float(os.environ.get("MIN_STOP_ATR", "0"))   # 25.12: OFF. Option: scalp stop >= N x ATR(14) of the 1h chart. Backtest NQ+ES 60d: flat-at-close -2.17R -> -2.01R, hold -0.62R -> -0.93R, same 7 trades = no evidence
 UNIVERSE = [
     # symbol, kind, macro tf, timing tf, style
     ("BTC-USD", "crypto", "1d", "15m", "swing"),
