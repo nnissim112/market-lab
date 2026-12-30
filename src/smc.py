@@ -65,13 +65,13 @@ def fvgs(df, start=0):
         z["mid"] = (z["top"] + z["bottom"]) / 2
     return out
 
-def interest_zones(df, tr):
+def interest_zones(df, tr, lvl=0.705):
     """Interest zone = combination of indications: discount (<=0.705 in uptrend, >=0.705 in
     downtrend) + an FVG there + liquidity (a swing low/high above it for longs/below for shorts)."""
     zones = []
     if tr.direction == "none":
         return zones
-    lvl705 = fib_level(tr, 0.705)
+    lvl705 = fib_level(tr, lvl)
     lows, highs = swings(df)
     lo_i, hi_i = sorted((tr.start_i, tr.end_i))
     for z in [f for f in fvgs(df, lo_i) if f["i"] <= hi_i]:   # FVGs inside the trend leg

@@ -11,9 +11,21 @@ START_EQUITY = 5000.0
 MIN_RR = 2.0
 FEES = {"crypto": 0.00055, "stock": 0.0002, "future": 0.0001}   # per side, APPROX
 MAX_LEV = {"crypto": 10, "stock": 1, "future": 20}
-MAX_SCALP_PER_DAY = 2   # 6.12: max 2 scalp entries per contract per NY day (NQ and ES counted separately)
-STOP_AFTER_SCALP_LOSS = True   # 18.12: after a losing scalp on a contract, no more scalps on it that NY day
+MAX_SCALP_PER_DAY = 2   # 30.12: 1-2 scalps per NY day, NQ and ES together (6.12 it was 2 per contract)
+STOP_AFTER_SCALP_LOSS = True   # 30.12: after a losing scalp, done for that NY day on both contracts (18.12 it was per contract)
 MIN_STOP_ATR = float(os.environ.get("MIN_STOP_ATR", "0"))   # 25.12: OFF. Option: scalp stop >= N x ATR(14) of the 1h chart. Backtest NQ+ES 60d: flat-at-close -2.17R -> -2.01R, hold -0.62R -> -0.93R, same 7 trades = no evidence
+# 30.12 lesson options, tested one at a time by tools/bt_lesson.py (60 days futures / stocks, 200 days crypto, R after fees).
+# Tiny samples: ON means "worth practising in the demo", not "proven".
+# futures: base 6 trades -2.27R | SEC_TREND 8, -2.01R | SEC_FILTER 5, -1.50R | TWIN 5, -0.69R (all at half risk)
+# stocks:  base 7 trades +3.99R | SEC_TREND 8, +2.98R | SEC_FILTER 5, -1.31R | BIGCAP_MID 15, +18.12R | ADAPT_TF 7, +4.09R
+# crypto:  base 2 trades -2.11R | SEC_TREND 5, -5.21R | SEC_FILTER 2, -2.11R | ADAPT_TF 2, -2.11R
+SEC_TREND = os.environ.get("SEC_TREND", "0") == "1"   # second way in: wait for a secondary trend out of the zone, enter on its correction
+SEC_FILTER = os.environ.get("SEC_FILTER", "0") == "1" # IFVG entries only when a secondary trend already left the zone
+BIGCAP_MID = os.environ.get("BIGCAP_MID", "1") == "1" # mega caps may turn at 0.5 + FVG, not only at 0.705
+ADAPT_TF = os.environ.get("ADAPT_TF", "0") == "1"     # fewer than 5 candles in the zone -> one timeframe lower (never 1 minute)
+TWIN = os.environ.get("TWIN", "1") == "1"             # NQ/ES confirm each other: both in zone = full risk, twin near a braking point = half, else no trade
+BIGCAPS = {"NVDA", "AAPL", "MSFT", "AMZN", "META", "GOOGL", "TSLA"}
+TWINS = {"NQ=F": "ES=F", "ES=F": "NQ=F"}
 UNIVERSE = [
     # symbol, kind, macro tf, timing tf, style
     ("BTC-USD", "crypto", "1d", "15m", "swing"),
@@ -41,16 +53,17 @@ def session_end(t):
     return e if t < e else e + pd.Timedelta(days=1)
 
 
-def scalp_count(st, sym, t=None):
-    """Scalp entries already taken today (NY session date, UTC) for this contract."""
+def scalp_block(st, t=None):
+    """30.12 discipline: 1-2 scalps a day over NQ and ES together, and done for the day after a win or a loss.
+    Returns the reason, or None. A blocked signal is still followed as an "as if" trade, with no money."""
     day = (t or now()).strftime("%Y-%m-%d")
-    return st.get("scalp_entries", {}).get(day, {}).get(sym, 0)
-
-
-def scalp_lost_today(st, sym, t=None):
-    """18.12: True if a scalp on this contract already lost today (two NQ stops on 17.12, the second one 45 min after the first)."""
-    day = (t or now()).strftime("%Y-%m-%d")
-    return sym in st.get("scalp_lost", {}).get(day, [])
+    if sum(st.get("scalp_entries", {}).get(day, {}).values()) >= MAX_SCALP_PER_DAY:
+        return "daily trade limit"
+    if STOP_AFTER_SCALP_LOSS and st.get("scalp_lost", {}).get(day):
+        return "already lost today"
+    if st.get("scalp_won", {}).get(day):
+        return "already won today"
+    return None
 
 
 def load():
@@ -99,6 +112,86 @@ def size(equity, risk_pct, entry, stop, kind):
         lev = MAX_LEV[kind]
     return position, risk_usd, round(lev, 2), stop_pct
 
+def flip(df):
+    """Mirror the chart (Invert Scale), so short rules reuse the long code."""
+    out = -df[["open", "high", "low", "close"]]
+    return out.rename(columns={"high": "low", "low": "high"})
+
+
+def secondary_trend(low_tf, z):
+    """Secondary trend out of an interest zone (long view): the low made inside the zone, then a rise that
+    breaks the last lower high before it. Returns (low, high, low_i, high_i) or None. APPROX."""
+    lo_z, hi_z = (z["bottom"], z["top"]) if z["dir"] == "long" else (-z["top"], -z["bottom"])
+    df = low_tf if z["dir"] == "long" else flip(low_tf)
+    lows = df["low"].values; highs = df["high"].values
+    touched = [i for i in range(len(df)) if lows[i] <= (lo_z + hi_z) / 2]
+    if not touched:
+        return None
+    low_i = touched[0] + int(lows[touched[0]:].argmin())
+    if len(df) - low_i < 6:
+        return None
+    hi_i = low_i + int(highs[low_i:].argmax())
+    before = [i for i in smc.swings(df)[1] if i < low_i]
+    if hi_i - low_i < 3 or not before or highs[hi_i] <= highs[before[-1]]:
+        return None
+    return float(lows[low_i]), float(highs[hi_i]), low_i, hi_i
+
+
+def secondary_entry(sym, kind, style, macro, tr, low_tf, zones, used, r):
+    """Lesson 30.12: price left the zone and made a secondary trend. Enter on its correction, 0.5 or deeper,
+    where it meets an FVG of that rise. Stop below the secondary trend's low, target >= 1:2."""
+    for z in zones:
+        if not z.get("key"):      # no key = the zone was already used
+            continue
+        t = secondary_trend(low_tf, z)
+        if not t:
+            continue
+        lo, hi, low_i, hi_i = t
+        long = z["dir"] == "long"
+        df = low_tf if long else flip(low_tf)
+        last = df.iloc[-1]
+        if hi_i >= len(df) - 1 or last["close"] <= lo:
+            continue
+        mid = (lo + hi) / 2
+        gaps = [f for f in smc.fvgs(df.iloc[low_i:hi_i + 1]) if f["side"] == "bull" and f["bottom"] <= mid]
+        if last["low"] > mid or not any(last["low"] <= f["top"] and last["close"] > f["bottom"] for f in gaps):
+            continue
+        entry, stop = float(last["close"]), lo - abs(lo) * 0.001
+        if entry < (z["bottom"] if long else -z["top"]):
+            continue
+        m = macro if long else flip(macro)
+        need = MIN_RR * (entry - stop)
+        tops = sorted(m["high"].iloc[i] for i in smc.swings(m)[1] if m["high"].iloc[i] - entry >= need)
+        end = tr.end if long else -tr.end
+        target = tops[0] if tops else (end if end - entry >= need else None)
+        if target is None:
+            continue
+        g = 1 if long else -1
+        return dict(symbol=sym, kind=kind, style=style, side=z["dir"], entry=g * entry, stop=g * stop,
+                    target=g * float(target), trigger=1, route="secondary", zone=z, trend=tr.__dict__,
+                    retrace=round(r, 3), rr=round((target - entry) / (entry - stop), 2))
+    return None
+
+
+def twin_factor(sym, side):
+    """28.11 + 30.12: how much of the risk the twin index allows (1 / 0.5 / 0)."""
+    tw = TWINS.get(sym)
+    if not tw:
+        return 1.0
+    macro, low = candles(tw, "future", "1h", 300), candles(tw, "future", "5m", 300)
+    if macro.empty or low.empty:
+        return 0.0
+    price, recent = float(low["close"].iloc[-1]), low.tail(12)
+    for z in smc.interest_zones(macro, smc.main_trend(macro)):
+        if z["dir"] == side and recent["low"].min() <= z["top"] and recent["high"].max() >= z["bottom"] \
+                and (price >= z["bottom"] if side == "long" else price <= z["top"]):
+            return 1.0
+    lows, highs = smc.swings(macro)
+    pts = [macro["low"].iloc[i] for i in lows] if side == "long" else [macro["high"].iloc[i] for i in highs]
+    ext = recent["low"].min() if side == "long" else recent["high"].max()
+    return 0.5 if any(abs(ext - p) <= 0.5 * atr(macro) for p in pts) else 0.0
+
+
 def find_entry(sym, kind, mtf, ttf, style, st):
     """Entry timing (19.11): (1) throw into the interest zone (crypto: burn the WHOLE zone),
     (2) trade above the level - a bearish FVG from the drop is reclaimed = IFVG,
@@ -112,18 +205,26 @@ def find_entry(sym, kind, mtf, ttf, style, st):
     r = smc.retrace(tr, macro["close"].iloc[-1])
     if r < 0.25:          # not measured before a 0.25 correction
         return None
-    zones = smc.interest_zones(macro, tr)
+    zones = smc.interest_zones(macro, tr, 0.5 if BIGCAP_MID and sym in BIGCAPS else 0.705)
     if not zones:
         return None
     low_tf = candles(sym, kind, ttf, 300)
     if low_tf.empty or len(low_tf) < 30:
         return None
+    if ADAPT_TF and ttf == "15m":
+        n = max(int(((low_tf["low"] <= z["top"]) & (low_tf["high"] >= z["bottom"])).sum()) for z in zones)
+        if 0 < n < 5:
+            finer = candles(sym, kind, "5m", 300)
+            if len(finer) >= 30:
+                low_tf = finer
     used = st.setdefault("used_zones", [])
     for z in zones:
         zkey = f'{sym}:{z["dir"]}:{z["bottom"]:.6g}:{z["top"]:.6g}'
         if zkey in used:            # one shot per interest zone; a stopped-out zone is spent
             continue
         z["key"] = zkey
+        if SEC_FILTER and not secondary_trend(low_tf, z):
+            continue
         if z["dir"] == "long":
             touched = low_tf[low_tf["low"] <= z["mid"]]
             if touched.empty:
@@ -206,6 +307,8 @@ def find_entry(sym, kind, mtf, ttf, style, st):
             return dict(symbol=sym, kind=kind, style=style, side="short", entry=entry, stop=stop,
                         target=float(target), trigger=trigger, zone=z, trend=tr.__dict__,
                         retrace=round(r, 3), rr=round((entry - target) / (stop - entry), 2))
+    if SEC_TREND:
+        return secondary_entry(sym, kind, style, macro, tr, low_tf, zones, used, r)
     return None
 
 def open_trade(st, setup):
@@ -221,30 +324,53 @@ def open_trade(st, setup):
         acc = st["accounts"][name]
         if setup["symbol"] in acc["open"]:
             continue
-        risk_pct = base * quality(setup["zone"], setup["trigger"])
+        risk_pct = base * quality(setup["zone"], setup["trigger"]) * setup.get("twin", 1.0)
         pos, risk_usd, lev, stop_pct = size(acc["equity"], risk_pct, setup["entry"], setup["stop"], setup["kind"])
         acc["open"][setup["symbol"]] = {**setup, "account": name, "opened": str(now()), "position": pos,
                                         "risk_usd": round(risk_usd, 2), "risk_pct": round(risk_pct * 100, 3),
                                         "leverage": lev, "stop_pct": round(stop_pct * 100, 3)}
 
+def open_shadow(st, setup, why):
+    sh = st.setdefault("shadow", {"open": {}, "used_zones": [], "trades": []})
+    sh["used_zones"].append(setup["zone"]["key"])
+    sh["open"][setup["symbol"]] = {**setup, "account": "as_if", "opened": str(now()), "blocked_by": why}
+
+
+def find_exit(t):
+    """(exit price, reason) once a trade hit its stop / target / session close, else (None, None)."""
+    df = candles(t["symbol"], t["kind"], "5m", 300)   # 4.12: was 50 bars (~4h) and missed stop/target hits between runs
+    if df.empty:
+        return None, None
+    df = df[df.index > pd.Timestamp(t["opened"])]
+    flat_at = session_end(pd.Timestamp(t["opened"])) if t.get("style") == "scalp" else None
+    for ts, b in df.iterrows():
+        if flat_at is not None and ts >= flat_at:   # 4.12: scalp = day trade, flat at NY close (TPT: no overnight)
+            return float(b["open"]), "session_close"
+        if t["side"] == "long":
+            if b["low"] <= t["stop"]: return t["stop"], "stop"
+            if b["high"] >= t["target"]: return t["target"], "target"
+        else:
+            if b["high"] >= t["stop"]: return t["stop"], "stop"
+            if b["low"] <= t["target"]: return t["target"], "target"
+    return None, None
+
+
+def manage_shadow(st):
+    sh = st.get("shadow", {"open": {}, "trades": []})
+    for sym, t in list(sh["open"].items()):
+        px, why = find_exit(t)
+        if px is None:
+            continue
+        gain = (px - t["entry"]) * (1 if t["side"] == "long" else -1) - 2 * FEES[t["kind"]] * t["entry"]
+        sh["trades"].append({**t, "closed": str(now()), "exit": px, "result": why,
+                             "R": round(gain / abs(t["entry"] - t["stop"]), 2)})
+        del sh["open"][sym]
+
+
 def manage(st):
     for name, acc in st["accounts"].items():
         for sym, t in list(acc["open"].items()):
-            df = candles(sym, t["kind"], "5m", 300)   # 4.12: was 50 bars (~4h) and missed stop/target hits between runs
-            if df.empty:
-                continue
-            df = df[df.index > pd.Timestamp(t["opened"])]
-            exit_px, why = None, None
-            flat_at = session_end(pd.Timestamp(t["opened"])) if t.get("style") == "scalp" else None
-            for ts, b in df.iterrows():
-                if flat_at is not None and ts >= flat_at:   # 4.12: scalp = day trade, flat at NY close (TPT: no overnight)
-                    exit_px, why = float(b["open"]), "session_close"; break
-                if t["side"] == "long":
-                    if b["low"] <= t["stop"]: exit_px, why = t["stop"], "stop"; break
-                    if b["high"] >= t["target"]: exit_px, why = t["target"], "target"; break
-                else:
-                    if b["high"] >= t["stop"]: exit_px, why = t["stop"], "stop"; break
-                    if b["low"] <= t["target"]: exit_px, why = t["target"], "target"; break
+            exit_px, why = find_exit(t)
             if exit_px is None:
                 continue
             move = (exit_px - t["entry"]) / t["entry"] * (1 if t["side"] == "long" else -1)
@@ -253,9 +379,9 @@ def manage(st):
             acc["equity"] = round(acc["equity"] + pnl, 2)
             st["trades"].append({**t, "closed": str(now()), "exit": exit_px, "result": why,
                                  "pnl": round(pnl, 2), "fees": round(fee, 2), "equity_after": acc["equity"]})
-            if t.get("style") == "scalp" and pnl < 0:
+            if t.get("style") == "scalp":
                 day = pd.Timestamp(t["opened"]).strftime("%Y-%m-%d")
-                sl = st.setdefault("scalp_lost", {})
+                sl = st.setdefault("scalp_lost" if pnl < 0 else "scalp_won", {})
                 for k in [k for k in sl if k != day]:
                     del sl[k]   # keep only the current day
                 if sym not in sl.setdefault(day, []):
@@ -267,22 +393,38 @@ def run(minutes=355, every=300, styles=("swing", "scalp")):
     end = time.time() + minutes * 60
     while True:
         manage(st)
+        manage_shadow(st)
         for sym, kind, mtf, ttf, style in UNIVERSE:
             if style not in styles:
                 continue
             if style == "scalp" and not ny_session():
                 continue   # GitHub cron can start hours late; scalp only inside the NY session
-            if style == "scalp" and scalp_count(st, sym) >= MAX_SCALP_PER_DAY:
-                continue   # 6.12: daily cap per contract
-            if style == "scalp" and STOP_AFTER_SCALP_LOSS and scalp_lost_today(st, sym):
-                continue   # 18.12: done for today on this contract after a losing scalp
+            block = scalp_block(st) if style == "scalp" else None
+            seen = st
+            if block:
+                sh = st.setdefault("shadow", {"open": {}, "used_zones": [], "trades": []})
+                if sym in sh["open"]:
+                    continue
+                seen = {"used_zones": st.get("used_zones", []) + sh["used_zones"]}
             if all(sym in a["open"] for a in st["accounts"].values()):
                 continue
             try:
-                s = find_entry(sym, kind, mtf, ttf, style, st)
+                s = find_entry(sym, kind, mtf, ttf, style, seen)
             except Exception as e:
                 print("scan error", sym, e); s = None
-            if s:
+            if s and TWIN and style == "scalp":
+                try:
+                    s["twin"] = twin_factor(sym, s["side"])
+                except Exception as e:
+                    print("twin error", sym, e); s["twin"] = 0.0
+                if s["twin"] == 0 and not block:
+                    block = "twin index does not confirm"
+                    if sym in st.get("shadow", {}).get("open", {}) or s["zone"]["key"] in st.get("shadow", {}).get("used_zones", []):
+                        continue
+            if s and block:
+                print("AS IF", s["symbol"], s["side"], s["entry"], s["rr"], block)
+                open_shadow(st, s, block)
+            elif s:
                 print("ENTRY", s["symbol"], s["side"], s["entry"], s["rr"])
                 open_trade(st, s)
         st["last_run"] = str(now())
