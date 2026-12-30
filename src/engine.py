@@ -12,6 +12,7 @@ MIN_RR = 2.0
 FEES = {"crypto": 0.00055, "stock": 0.0002, "future": 0.0001}   # per side, APPROX
 MAX_LEV = {"crypto": 10, "stock": 1, "future": 20}
 MAX_SCALP_PER_DAY = 2   # 30.12: 1-2 scalps per NY day, NQ and ES together (6.12 it was 2 per contract)
+MAX_DAILY_RISK_USD = 120.0   # 30.12: all scalps of one NY day together may risk up to $120 per account
 STOP_AFTER_SCALP_LOSS = True   # 30.12: after a losing scalp, done for that NY day on both contracts (18.12 it was per contract)
 MIN_STOP_ATR = float(os.environ.get("MIN_STOP_ATR", "0"))   # 25.12: OFF. Option: scalp stop >= N x ATR(14) of the 1h chart. Backtest NQ+ES 60d: flat-at-close -2.17R -> -2.01R, hold -0.62R -> -0.93R, same 7 trades = no evidence
 # 30.12 lesson options, tested one at a time by tools/bt_lesson.py (60 days futures / stocks, 200 days crypto, R after fees).
@@ -311,6 +312,13 @@ def find_entry(sym, kind, mtf, ttf, style, st):
         return secondary_entry(sym, kind, style, macro, tr, low_tf, zones, used, r)
     return None
 
+def scalp_risk_today(st, name, t=None):
+    """Dollars this account already risked on scalps opened today (open + closed)."""
+    day = (t or now()).strftime("%Y-%m-%d")
+    rows = list(st["accounts"][name]["open"].values()) + [x for x in st["trades"] if x.get("account") == name]
+    return sum(x["risk_usd"] for x in rows if x.get("style") == "scalp" and str(x["opened"])[:10] == day)
+
+
 def open_trade(st, setup):
     st.setdefault("used_zones", []).append(setup["zone"]["key"])
     if setup.get("style") == "scalp":
@@ -326,6 +334,13 @@ def open_trade(st, setup):
             continue
         risk_pct = base * quality(setup["zone"], setup["trigger"]) * setup.get("twin", 1.0)
         pos, risk_usd, lev, stop_pct = size(acc["equity"], risk_pct, setup["entry"], setup["stop"], setup["kind"])
+        if setup.get("style") == "scalp":
+            left = MAX_DAILY_RISK_USD - scalp_risk_today(st, name)
+            if left <= 0:
+                continue
+            if risk_usd > left:      # shrink the trade to what is left of the daily risk
+                cut = left / risk_usd
+                pos, risk_usd, risk_pct, lev = pos * cut, left, risk_pct * cut, max(1.0, round(lev * cut, 2))
         acc["open"][setup["symbol"]] = {**setup, "account": name, "opened": str(now()), "position": pos,
                                         "risk_usd": round(risk_usd, 2), "risk_pct": round(risk_pct * 100, 3),
                                         "leverage": lev, "stop_pct": round(stop_pct * 100, 3)}
