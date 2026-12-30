@@ -1,8 +1,9 @@
 name: demo
 on:
   schedule:
-    - cron: "25 14 * * 1-5"   # 16:25-22:20 Israel (winter): New York session, best liquidity
-    - cron: "0 8 * * *"       # short daily swing check, crypto trades 7 days
+    # GitHub delivers these 4-10 hours late, so there is one every hour and engine.py "auto" decides:
+    # inside the New York session = stay until the close, otherwise = one quick swing check
+    - cron: "7 3-20 * * *"
   workflow_dispatch:
     inputs:
       minutes: {default: "5"}
@@ -17,15 +18,13 @@ jobs:
         with: {repository: "${{ github.repository_owner }}/short-term-journal", token: "${{ secrets.JOURNAL_TOKEN }}", path: journal}
       - uses: actions/setup-python@v5
         with: {python-version: "3.12"}
-      - run: pip install -q pandas yfinance matplotlib
+      - run: pip install -q pandas yfinance matplotlib pandas_market_calendars
       - name: trade
         env: {JOURNAL_DIR: "${{ github.workspace }}/journal"}
         run: |
           cd src
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then M=${{ inputs.minutes }}; S=swing,scalp
-          elif [ "${{ github.event.schedule }}" = "0 8 * * *" ]; then M=10; S=swing
-          else M=350; S=swing,scalp; fi
-          python engine.py $M $S
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.minutes }}" != "auto" ]; then M=${{ inputs.minutes }}; else M=auto; fi
+          python engine.py $M swing,scalp
           python report.py
       - name: save journal (private repo)
         if: always()

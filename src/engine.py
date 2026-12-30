@@ -48,6 +48,33 @@ def ny_session(t=None):
     return t.weekday() < 5 and 14 * 60 + 30 <= m < 21 * 60
 
 
+def scalp_pause(t=None):
+    """26.12: no scalps in the holiday weeks (24.12 to 2.1), when the exchange is closed, or on a short day. Swing goes on."""
+    d = (t or now()).date()
+    if (d.month, d.day) >= (12, 24) or (d.month, d.day) <= (1, 2):
+        return True
+    try:
+        import pandas_market_calendars as mcal
+        day = mcal.get_calendar("NYSE").schedule(start_date=d, end_date=d)
+        return day.empty or (day["market_close"].iloc[0] - day["market_open"].iloc[0]) < pd.Timedelta(hours=6, minutes=30)
+    except Exception as e:
+        print("calendar error", e)
+        return False
+
+
+def auto_plan(t=None):
+    """30.12: GitHub starts scheduled runs hours late, so many triggers fire and each decides on arrival.
+    Returns (seconds to wait, minutes to run)."""
+    t = t or now()
+    start, end = t.replace(hour=14, minute=30, second=0), t.replace(hour=21, minute=0, second=0)
+    if t.weekday() >= 5 or t >= end or scalp_pause(t):
+        return 0, 1                                    # one quick swing check
+    wait = max(0, (start - t).total_seconds())
+    if wait > 3600:
+        return 0, 1
+    return int(wait), max(1, int(min(345 - wait / 60, (end - max(t, start)).total_seconds() / 60)))
+
+
 def session_end(t):
     """End of the NY session (21:00 UTC) on the day the scalp was opened."""
     e = t.normalize() + pd.Timedelta(hours=21)
@@ -406,13 +433,14 @@ def manage(st):
 def run(minutes=355, every=300, styles=("swing", "scalp")):
     st = load()
     end = time.time() + minutes * 60
+    paused = scalp_pause()
     while True:
         manage(st)
         manage_shadow(st)
         for sym, kind, mtf, ttf, style in UNIVERSE:
             if style not in styles:
                 continue
-            if style == "scalp" and not ny_session():
+            if style == "scalp" and (paused or not ny_session()):
                 continue   # GitHub cron can start hours late; scalp only inside the NY session
             block = scalp_block(st) if style == "scalp" else None
             seen = st
@@ -450,6 +478,11 @@ def run(minutes=355, every=300, styles=("swing", "scalp")):
 
 if __name__ == "__main__":
     import sys
-    m = int(sys.argv[1]) if len(sys.argv) > 1 else 355
     styles = tuple(sys.argv[2].split(",")) if len(sys.argv) > 2 else ("swing", "scalp")
-    run(m, 300 if m > 10 else 1, styles)
+    if len(sys.argv) > 1 and sys.argv[1] == "auto":
+        wait, m = auto_plan()
+        print("PLAN wait", wait, "s, run", m, "min", flush=True)
+        time.sleep(wait)
+    else:
+        m = int(sys.argv[1]) if len(sys.argv) > 1 else 355
+    run(m, 300 if m > 10 else 60, styles)
