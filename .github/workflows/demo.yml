@@ -3,7 +3,7 @@ on:
   schedule:
     # GitHub delivers these 4-10 hours late, so there is one every hour and engine.py "auto" decides:
     # inside the New York session = stay until the close, otherwise = one quick swing check
-    - cron: "7 3-20 * * *"
+    - cron: "7 * * * *"     # 24/7: crypto trades at night and on weekends too
   workflow_dispatch:
     inputs:
       minutes: {default: "5"}

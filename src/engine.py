@@ -62,6 +62,19 @@ def scalp_pause(t=None):
         return False
 
 
+def stocks_open(t=None):
+    """30.12: runs are now around the clock, so stocks may be entered only while the exchange is really open
+    (at night the last price is stale and nobody could have bought at it)."""
+    t = pd.Timestamp(t or now())
+    try:
+        import pandas_market_calendars as mcal
+        day = mcal.get_calendar("NYSE").schedule(start_date=t.date(), end_date=t.date())
+        return not day.empty and bool(day["market_open"].iloc[0] <= t < day["market_close"].iloc[0])
+    except Exception as e:
+        print("calendar error", e)
+        return ny_session(t)
+
+
 def auto_plan(t=None):
     """30.12: GitHub starts scheduled runs hours late, so many triggers fire and each decides on arrival.
     Returns (seconds to wait, minutes to run)."""
@@ -437,11 +450,14 @@ def run(minutes=355, every=300, styles=("swing", "scalp")):
     while True:
         manage(st)
         manage_shadow(st)
+        stocks = stocks_open()
         for sym, kind, mtf, ttf, style in UNIVERSE:
             if style not in styles:
                 continue
             if style == "scalp" and (paused or not ny_session()):
                 continue   # GitHub cron can start hours late; scalp only inside the NY session
+            if kind == "stock" and not stocks:
+                continue
             block = scalp_block(st) if style == "scalp" else None
             seen = st
             if block:
