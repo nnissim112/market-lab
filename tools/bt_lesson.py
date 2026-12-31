@@ -76,7 +76,7 @@ def one(a):
         if style == "scalp" and not sess(t): continue
         if until is not None and t <= until: continue
         d = t.strftime("%Y-%m-%d")
-        if style == "scalp" and (day_n.get(d, 0) >= engine.MAX_SCALP_PER_DAY or d in lost): continue
+        if style == "scalp" and (day_n.get(d, 0) >= engine.MAX_SCALP_PER_DAY or (engine.STOP_AFTER_SCALP_LOSS and d in lost)): continue
         cur["t"] = t
         s = engine.find_entry(sym, kind, macro_tf, ttf, style, st)
         if not s: continue

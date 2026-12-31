@@ -13,7 +13,7 @@ FEES = {"crypto": 0.00055, "stock": 0.0002, "future": 0.0001}   # per side, APPR
 MAX_LEV = {"crypto": 10, "stock": 1, "future": 20}
 MAX_SCALP_PER_DAY = 2   # 30.12: 1-2 scalps per NY day, NQ and ES together (6.12 it was 2 per contract)
 MAX_DAILY_RISK_USD = 120.0   # 30.12: all scalps of one NY day together may risk up to $120 per account
-STOP_AFTER_SCALP_LOSS = True   # 30.12: after a losing scalp, done for that NY day on both contracts (18.12 it was per contract)
+STOP_AFTER_SCALP_LOSS = False  # 31.12: a second scalp is allowed after a loss, inside what is left of the $120 (30.12 it stopped the day)
 MIN_STOP_ATR = float(os.environ.get("MIN_STOP_ATR", "0"))   # 25.12: OFF. Option: scalp stop >= N x ATR(14) of the 1h chart. Backtest NQ+ES 60d: flat-at-close -2.17R -> -2.01R, hold -0.62R -> -0.93R, same 7 trades = no evidence
 # 30.12 lesson options, tested one at a time by tools/bt_lesson.py (60 days futures / stocks, 200 days crypto, R after fees).
 # Tiny samples: ON means "worth practising in the demo", not "proven".
@@ -108,7 +108,7 @@ def session_end(t):
 
 
 def scalp_block(st, t=None):
-    """30.12 discipline: 1-2 scalps a day over NQ and ES together, and done for the day after a win or a loss.
+    """30.12 discipline: 1-2 scalps a day over NQ and ES together, and done for the day after a win (31.12: a loss no longer ends the day).
     Returns the reason, or None. A blocked signal is still followed as an "as if" trade, with no money."""
     day = (t or now()).strftime("%Y-%m-%d")
     if sum(st.get("scalp_entries", {}).get(day, {}).values()) >= MAX_SCALP_PER_DAY:
