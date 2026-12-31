@@ -10,9 +10,14 @@ import engine
 
 VARS = {"BASE": {}, "SEC_TREND": {"SEC_TREND": True}, "SEC_FILTER": {"SEC_FILTER": True},
         "BIGCAP_MID": {"BIGCAP_MID": True}, "ADAPT_TF": {"ADAPT_TF": True}, "TWIN": {"TWIN": True}}
-FOR = {"futures": ["BASE", "SEC_TREND", "SEC_FILTER", "TWIN"],
-       "stocks": ["BASE", "SEC_TREND", "SEC_FILTER", "BIGCAP_MID", "ADAPT_TF"],
-       "crypto": ["BASE", "SEC_TREND", "SEC_FILTER", "ADAPT_TF"]}
+LESSON = ["RETEST_ABOVE", "ZONE_OVER", "ASIA_OUT", "LATE", "SHARED_EXIT", "TWIN_EDGE"]
+LIVE = {"BIGCAP_MID": True, "TWIN": True}          # what already runs since 30.12
+VARS |= {"LIVE": LIVE} | {k: {**LIVE, k: True} for k in LESSON}
+VARS["NO_ASIA"] = {**LIVE, **{k: True for k in LESSON if k != "ASIA_OUT"}}
+VARS["ALL"] = {**LIVE, **{k: True for k in LESSON}}
+FOR = {"futures": ["BASE", "SEC_TREND", "SEC_FILTER", "TWIN", "LIVE"] + LESSON + ["NO_ASIA", "ALL"],
+       "stocks": ["BASE", "SEC_TREND", "SEC_FILTER", "BIGCAP_MID", "ADAPT_TF", "LIVE", "RETEST_ABOVE", "ZONE_OVER", "NO_ASIA"],
+       "crypto": ["BASE", "SEC_TREND", "SEC_FILTER", "ADAPT_TF", "RETEST_ABOVE", "ZONE_OVER", "NO_ASIA"]}
 DUR = {"5m": 5, "15m": 15, "1h": 60, "1d": 1440}
 CACHE = os.environ.get("BT_CACHE", "/tmp/bt_cache"); os.makedirs(CACHE, exist_ok=True)
 
@@ -54,8 +59,9 @@ def sess(t):
 
 def one(a):
     grp, kind, sym, macro_tf, ttf, style, var = a
-    for k in VARS: setattr(engine, k, False) if k != "BASE" else None   # workers are reused: clear flags of the previous job
+    for k in ["SEC_TREND", "SEC_FILTER", "BIGCAP_MID", "ADAPT_TF", "TWIN"] + LESSON: setattr(engine, k, False)   # workers are reused: clear flags of the previous job
     for k, v in VARS[var].items(): setattr(engine, k, v)
+    engine.LESSON_STYLES = {"scalp", "swing"}   # test the lesson rules on every market
     data, cur = {}, {}
     def fake(symbol, k, tf, n=300, retries=3):
         if (symbol, tf) not in data:
@@ -83,6 +89,9 @@ def one(a):
             if style == "scalp" and not sess(ts): res, px, until = "session", b["open"], ts; break
             if (b["low"] <= s["stop"]) if L else (b["high"] >= s["stop"]): res, px, until = "stop", s["stop"], ts; break
             if (b["high"] >= s["target"]) if L else (b["low"] <= s["target"]): res, px, until = "target", s["target"], ts; break
+            if engine.SHARED_EXIT and style == "scalp" and (b["close"] > s["entry"]) == L:
+                cur["t"] = ts + pd.Timedelta(minutes=DUR[ttf])
+                if engine.shared_hit(sym, s["side"], t, s["entry"]) is not None: res, px, until = "shared", b["close"], ts; break
         if px is None: px = fine["close"].iloc[-1]
         R = ((px - s["entry"]) * (1 if L else -1) - 2 * engine.FEES[kind] * s["entry"]) / risk * w
         if R < 0: lost.add(d)

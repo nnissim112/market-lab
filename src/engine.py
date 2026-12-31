@@ -25,6 +25,19 @@ SEC_FILTER = os.environ.get("SEC_FILTER", "0") == "1" # IFVG entries only when a
 BIGCAP_MID = os.environ.get("BIGCAP_MID", "1") == "1" # mega caps may turn at 0.5 + FVG, not only at 0.705
 ADAPT_TF = os.environ.get("ADAPT_TF", "0") == "1"     # fewer than 5 candles in the zone -> one timeframe lower (never 1 minute)
 TWIN = os.environ.get("TWIN", "1") == "1"             # NQ/ES confirm each other: both in zone = full risk, twin near a braking point = half, else no trade
+# Written summary of the 30.12 lesson (31.12). ON for scalps: they are the course's own index rules. Whatever they block is
+# followed "as if" under the old rules, so the journal shows whether they help. Tiny samples (60 days, R after fees):
+# futures: before 5 trades -0.69R | RETEST_ABOVE 4, -0.57R | ZONE_OVER 5, -0.69R | ASIA_OUT 5, -0.69R | LATE 3, -0.83R
+#          SHARED_EXIT 6, -0.24R | TWIN_EDGE 5, -1.07R | all together 1, +0.11R
+# stocks:  before 16 trades +18.13R | RETEST_ABOVE 17, +1.42R | ZONE_OVER 12, +15.42R -> not used for swing, only tagged ("lesson")
+LESSON_STYLES = {"scalp"}
+RULES_ON = True      # switched off for a moment to find the "as if" trade of the old rules
+RETEST_ABOVE = os.environ.get("RETEST_ABOVE", "1") == "1"   # retest from the far side of the WHOLE zone, after 2+ closes there, on a candle in our direction
+ZONE_OVER = os.environ.get("ZONE_OVER", "1") == "1"         # price already reached the next zone -> the previous zone is finished
+ASIA_OUT = os.environ.get("ASIA_OUT", "1") == "1"           # scalp only after price left the Asia range (02:00-07:00 Israel), never inside it
+LATE = os.environ.get("LATE", "1") == "1"                   # both indices already reached a range point since the zone -> too late to join
+SHARED_EXIT = os.environ.get("SHARED_EXIT", "1") == "1"     # both indices at a range point while the scalp is in profit -> take the profit
+TWIN_EDGE = os.environ.get("TWIN_EDGE", "1") == "1"         # edge of the twin's Asia range counts as a braking point too
 BIGCAPS = {"NVDA", "AAPL", "MSFT", "AMZN", "META", "GOOGL", "TSLA"}
 TWINS = {"NQ=F": "ES=F", "ES=F": "NQ=F"}
 UNIVERSE = [
@@ -214,6 +227,90 @@ def secondary_entry(sym, kind, style, macro, tr, low_tf, zones, used, r):
     return None
 
 
+def asia_range(df):
+    """(high, low) of the Asia session, 02:00-07:00 Israel time, on the day of the last 5m candle. None before it ended."""
+    if df.empty:
+        return None
+    il = df.index.tz_convert("Asia/Jerusalem")
+    if il[-1].hour < 7:
+        return None
+    a = df[(il.date == il[-1].date()) & (il.hour >= 2) & (il.hour < 7)]
+    return (float(a["high"].max()), float(a["low"].min())) if len(a) >= 30 else None
+
+
+def range_hit(df, side, since, ref):
+    """First candle after `since` that reached High / Mid / Low of the Asia range on the profit side of `ref`."""
+    rng = asia_range(df)
+    after = df[df.index > since]
+    if rng is None or after.empty:
+        return None
+    pts = [rng[0], sum(rng) / 2, rng[1]]
+    if side == "long":
+        pts = [p for p in pts if p > ref]
+        hit = after[after["high"] >= min(pts)] if pts else after.iloc[:0]
+    else:
+        pts = [p for p in pts if p < ref]
+        hit = after[after["low"] <= max(pts)] if pts else after.iloc[:0]
+    return None if hit.empty else hit.index[0]
+
+
+def shared_hit(sym, side, since, ref, own=None):
+    """Time when BOTH indices had reached a range point since `since`, or None."""
+    own = candles(sym, "future", "5m", 300) if own is None else own
+    tw = candles(TWINS[sym], "future", "5m", 300)
+    if own.empty or tw.empty:
+        return None
+    before = tw[tw.index <= since]
+    if before.empty:
+        return None
+    a = range_hit(own, side, since, ref)
+    b = range_hit(tw, side, since, float(before["close"].iloc[-1]))
+    return max(a, b) if a is not None and b is not None else None
+
+
+def strict(style):
+    return RULES_ON and style in LESSON_STYLES
+
+
+def lesson_ok(sym, style, z, zones, f, low_tf, ext_i, bars, force=False):
+    """31.12 checks before an entry. ext_i = candle of the lowest low (highest high) in the zone,
+    bars = candles from the one that reclaimed the FVG until now."""
+    if not force and not strict(style):
+        return True
+    long = z["dir"] == "long"
+    ext = float(low_tf["low"].iloc[ext_i] if long else low_tf["high"].iloc[ext_i])
+    if ZONE_OVER and any(o["dir"] == z["dir"] and (o["top"] < z["bottom"] and ext <= o["top"] if long
+                         else o["bottom"] > z["top"] and ext >= o["bottom"]) for o in zones):
+        return False
+    if RETEST_ABOVE:
+        b = bars if long else flip(bars)
+        line = max(f["top"], z["top"]) if long else -min(f["bottom"], z["bottom"])
+        last = b.iloc[-1]
+        if not (last["low"] <= line < last["close"] and last["close"] > last["open"]
+                and int((b["close"].iloc[:-1] > line).sum()) >= 2):
+            return False
+    if style == "scalp":
+        if ASIA_OUT:
+            rng = asia_range(low_tf)
+            if rng is None or (ext >= rng[1] if long else ext <= rng[0]):
+                return False
+        if LATE and shared_hit(sym, z["dir"], low_tf.index[ext_i], float(low_tf["close"].iloc[-1]), low_tf) is not None:
+            return False
+    return True
+
+
+def smt(sym, side, back=48, recent=12):
+    """SMT: one index broke its previous low (high), the other did not. Only written in the journal, never a trigger. APPROX."""
+    broke = []
+    for x in (sym, TWINS[sym]):
+        df = candles(x, "future", "5m", 300)
+        if len(df) < back + recent:
+            return None
+        old, new = df.iloc[-back - recent:-recent], df.tail(recent)
+        broke.append(bool(new["low"].min() < old["low"].min() if side == "long" else new["high"].max() > old["high"].max()))
+    return broke[0] != broke[1]
+
+
 def twin_factor(sym, side):
     """28.11 + 30.12: how much of the risk the twin index allows (1 / 0.5 / 0)."""
     tw = TWINS.get(sym)
@@ -229,6 +326,9 @@ def twin_factor(sym, side):
             return 1.0
     lows, highs = smc.swings(macro)
     pts = [macro["low"].iloc[i] for i in lows] if side == "long" else [macro["high"].iloc[i] for i in highs]
+    rng = asia_range(low) if TWIN_EDGE and RULES_ON else None
+    if rng:
+        pts.append(rng[1] if side == "long" else rng[0])
     ext = recent["low"].min() if side == "long" else recent["high"].max()
     return 0.5 if any(abs(ext - p) <= 0.5 * atr(macro) for p in pts) else 0.0
 
@@ -292,9 +392,12 @@ def find_entry(sym, kind, mtf, ttf, style, st):
             if post.empty:
                 continue
             last = post.iloc[-1]
-            retest = last["low"] <= f["top"] and last["close"] > f["bottom"]
+            retest = (RETEST_ABOVE and strict(style)) or (last["low"] <= f["top"] and last["close"] > f["bottom"])   # RETEST_ABOVE is checked in lesson_ok
             if not retest:
                 continue
+            if not lesson_ok(sym, style, z, zones, f, low_tf, low_i, after.iloc[rc_i:]):
+                continue
+            fits = lesson_ok(sym, style, z, zones, f, low_tf, low_i, after.iloc[rc_i:], force=True)
             entry, stop = float(last["close"]), float(sweep_low) * 0.999
             stop = min_stop(style, macro, entry, stop, "long")
             if entry < z["bottom"]:      # 27.11: price still below the zone = zone broke/burnt, not a manipulation -> delete
@@ -307,7 +410,7 @@ def find_entry(sym, kind, mtf, ttf, style, st):
             if target is None:
                 continue
             return dict(symbol=sym, kind=kind, style=style, side="long", entry=entry, stop=stop,
-                        target=float(target), trigger=trigger, zone=z, trend=tr.__dict__,
+                        target=float(target), trigger=trigger, lesson=bool(fits), zone=z, trend=tr.__dict__,
                         retrace=round(r, 3), rr=round((target - entry) / (entry - stop), 2))
         else:   # short: mirror image (Invert Scale)
             touched = low_tf[low_tf["high"] >= z["mid"]]
@@ -334,8 +437,11 @@ def find_entry(sym, kind, mtf, ttf, style, st):
             if post.empty:
                 continue
             last = post.iloc[-1]
-            if not (last["high"] >= f["bottom"] and last["close"] < f["top"]):
+            if not (RETEST_ABOVE and strict(style)) and not (last["high"] >= f["bottom"] and last["close"] < f["top"]):
                 continue
+            if not lesson_ok(sym, style, z, zones, f, low_tf, hi_i, after.loc[broken.index[0]:]):
+                continue
+            fits = lesson_ok(sym, style, z, zones, f, low_tf, hi_i, after.loc[broken.index[0]:], force=True)
             entry, stop = float(last["close"]), float(sweep_high) * 1.001
             stop = min_stop(style, macro, entry, stop, "short")
             if entry > z["top"]:         # 27.11: mirror, price still above the zone = burnt zone
@@ -346,7 +452,7 @@ def find_entry(sym, kind, mtf, ttf, style, st):
             if target is None:
                 continue
             return dict(symbol=sym, kind=kind, style=style, side="short", entry=entry, stop=stop,
-                        target=float(target), trigger=trigger, zone=z, trend=tr.__dict__,
+                        target=float(target), trigger=trigger, lesson=bool(fits), zone=z, trend=tr.__dict__,
                         retrace=round(r, 3), rr=round((entry - target) / (stop - entry), 2))
     if SEC_TREND:
         return secondary_entry(sym, kind, style, macro, tr, low_tf, zones, used, r)
@@ -391,6 +497,24 @@ def open_shadow(st, setup, why):
     sh["open"][setup["symbol"]] = {**setup, "account": "as_if", "opened": str(now()), "blocked_by": why}
 
 
+def old_rules(st, sym, kind, mtf, ttf, style):
+    """31.12: a scalp that only the rules before 31.12 would take is followed with no money."""
+    global RULES_ON
+    sh = st.setdefault("shadow", {"open": {}, "used_zones": [], "trades": []})
+    if sym in sh["open"]:
+        return
+    RULES_ON = False
+    try:
+        s = find_entry(sym, kind, mtf, ttf, style, {"used_zones": st.get("used_zones", []) + sh["used_zones"]})
+        if s and TWIN:
+            s["twin"] = twin_factor(sym, s["side"])
+    finally:
+        RULES_ON = True
+    if s and s.get("twin", 1.0) > 0:
+        print("AS IF", sym, s["side"], s["entry"], s["rr"], "lesson rules 31.12")
+        open_shadow(st, {**s, "old_rules": True}, "lesson rules 31.12")
+
+
 def find_exit(t):
     """(exit price, reason) once a trade hit its stop / target / session close, else (None, None)."""
     df = candles(t["symbol"], t["kind"], "5m", 300)   # 4.12: was 50 bars (~4h) and missed stop/target hits between runs
@@ -398,6 +522,7 @@ def find_exit(t):
         return None, None
     df = df[df.index > pd.Timestamp(t["opened"])]
     flat_at = session_end(pd.Timestamp(t["opened"])) if t.get("style") == "scalp" else None
+    both = shared_hit(t["symbol"], t["side"], pd.Timestamp(t["opened"]), t["entry"]) if SHARED_EXIT and not t.get("old_rules") and flat_at is not None and t["symbol"] in TWINS else None
     for ts, b in df.iterrows():
         if flat_at is not None and ts >= flat_at:   # 4.12: scalp = day trade, flat at NY close (TPT: no overnight)
             return float(b["open"]), "session_close"
@@ -407,6 +532,8 @@ def find_exit(t):
         else:
             if b["high"] >= t["stop"]: return t["stop"], "stop"
             if b["low"] <= t["target"]: return t["target"], "target"
+        if both is not None and ts >= both and (b["close"] > t["entry"]) == (t["side"] == "long"):
+            return float(b["close"]), "shared_target"
     return None, None
 
 
@@ -474,12 +601,18 @@ def run(minutes=355, every=300, styles=("swing", "scalp")):
             if s and TWIN and style == "scalp":
                 try:
                     s["twin"] = twin_factor(sym, s["side"])
+                    s["smt"] = smt(sym, s["side"])
                 except Exception as e:
                     print("twin error", sym, e); s["twin"] = 0.0
                 if s["twin"] == 0 and not block:
                     block = "twin index does not confirm"
                     if sym in st.get("shadow", {}).get("open", {}) or s["zone"]["key"] in st.get("shadow", {}).get("used_zones", []):
                         continue
+            if not s and not block and style == "scalp":
+                try:
+                    old_rules(st, sym, kind, mtf, ttf, style)
+                except Exception as e:
+                    print("as-if error", sym, e)
             if s and block:
                 print("AS IF", s["symbol"], s["side"], s["entry"], s["rr"], block)
                 open_shadow(st, s, block)

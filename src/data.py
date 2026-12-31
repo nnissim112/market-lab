@@ -15,7 +15,7 @@ def _cb(symbol, tf, n=300):
 
 def _yf(symbol, tf, n=300):
     import yfinance as yf
-    period = {"5m": "5d", "15m": "30d", "1h": "180d", "1d": "5y", "1wk": "15y"}[tf]
+    period = {"5m": "7d", "15m": "30d", "1h": "180d", "1d": "5y", "1wk": "15y"}[tf]
     df = yf.download(symbol, period=period, interval=tf, progress=False, auto_adjust=False)
     if df is None or df.empty:
         return pd.DataFrame()
