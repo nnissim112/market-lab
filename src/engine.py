@@ -38,6 +38,11 @@ ASIA_OUT = os.environ.get("ASIA_OUT", "1") == "1"           # scalp only after p
 LATE = os.environ.get("LATE", "1") == "1"                   # both indices already reached a range point since the zone -> too late to join
 SHARED_EXIT = os.environ.get("SHARED_EXIT", "1") == "1"     # both indices at a range point while the scalp is in profit -> take the profit
 TWIN_EDGE = os.environ.get("TWIN_EDGE", "1") == "1"         # edge of the twin's Asia range counts as a braking point too
+# 2.1.2027 (grill, ניסים: yes): lesson 30.12 - the stop is set before the entry and never widened; it moves only after
+# the FIRST target (a braking point), to just under the last correction, and keeps following the corrections.
+# Backtest 2.1.2027, 1-minute HistData NQ/ES 2023-11.2026, realistic micro costs: live rules 44 trades -0.287R -> -0.274R
+# with TRAIL; Mikol Asia model 795 trades -0.075R -> -0.088R; NY-only 543 trades -0.025R -> -0.080R. No gain -> OFF.
+TRAIL = os.environ.get("TRAIL", "0") == "1"
 BIGCAPS = {"NVDA", "AAPL", "MSFT", "AMZN", "META", "GOOGL", "TSLA"}
 TWINS = {"NQ=F": "ES=F", "ES=F": "NQ=F"}
 UNIVERSE = [
@@ -333,6 +338,21 @@ def twin_factor(sym, side):
     return 0.5 if any(abs(ext - p) <= 0.5 * atr(macro) for p in pts) else 0.0
 
 
+def first_target(macro, low_tf, style, side, entry, stop, target):
+    """First target = the nearest braking point on the way to the target that is at least 1R away:
+    a swing high (low) of the macro chart, or for scalps a point of the Asia range (High / Mid / Low). None = no trailing."""
+    g = 1 if side == "long" else -1
+    risk = abs(entry - stop)
+    lows, highs = smc.swings(macro)
+    pts = [macro["high"].iloc[i] for i in highs] if g == 1 else [macro["low"].iloc[i] for i in lows]
+    if style == "scalp":
+        rng = asia_range(low_tf)
+        if rng:
+            pts += [rng[0], sum(rng) / 2, rng[1]]
+    pts = [float(p) for p in pts if risk <= g * (p - entry) < g * (target - entry)]
+    return (min(pts) if g == 1 else max(pts)) if pts else None
+
+
 def find_entry(sym, kind, mtf, ttf, style, st):
     """Entry timing (19.11): (1) throw into the interest zone (crypto: burn the WHOLE zone),
     (2) trade above the level - a bearish FVG from the drop is reclaimed = IFVG,
@@ -410,7 +430,7 @@ def find_entry(sym, kind, mtf, ttf, style, st):
             if target is None:
                 continue
             return dict(symbol=sym, kind=kind, style=style, side="long", entry=entry, stop=stop,
-                        target=float(target), trigger=trigger, lesson=bool(fits), zone=z, trend=tr.__dict__,
+                        t1=first_target(macro, low_tf, style, "long", entry, stop, float(target)), target=float(target), trigger=trigger, lesson=bool(fits), zone=z, trend=tr.__dict__,
                         retrace=round(r, 3), rr=round((target - entry) / (entry - stop), 2))
         else:   # short: mirror image (Invert Scale)
             touched = low_tf[low_tf["high"] >= z["mid"]]
@@ -452,7 +472,7 @@ def find_entry(sym, kind, mtf, ttf, style, st):
             if target is None:
                 continue
             return dict(symbol=sym, kind=kind, style=style, side="short", entry=entry, stop=stop,
-                        target=float(target), trigger=trigger, lesson=bool(fits), zone=z, trend=tr.__dict__,
+                        t1=first_target(macro, low_tf, style, "short", entry, stop, float(target)), target=float(target), trigger=trigger, lesson=bool(fits), zone=z, trend=tr.__dict__,
                         retrace=round(r, 3), rr=round((entry - target) / (stop - entry), 2))
     if SEC_TREND:
         return secondary_entry(sym, kind, style, macro, tr, low_tf, zones, used, r)
@@ -515,6 +535,41 @@ def old_rules(st, sym, kind, mtf, ttf, style):
         open_shadow(st, {**s, "old_rules": True}, "lesson rules 31.12")
 
 
+def walk_exit(t, df, flat_at=None, both=None, k=2):
+    """Walk the candles after the entry. Returns (exit price, reason, candle time) or (None, None, None).
+    Stop is checked before target inside one candle (the worse case). With TRAIL: after the first target (t["t1"])
+    the stop goes under the last correction (a 5m swing low / high confirmed by k candles on each side),
+    and only ever tighter. It is never moved before the first target."""
+    L = t["side"] == "long"
+    stop, t1, armed = t["stop"], (t.get("t1") if TRAIL else None), False
+    hi, lo, idx = df["high"].values, df["low"].values, df.index
+    for j, ts in enumerate(idx):
+        b = df.iloc[j]
+        if flat_at is not None and ts >= flat_at:   # 4.12: scalp = day trade, flat at NY close (TPT: no overnight)
+            return float(b["open"]), "session_close", ts
+        moved = stop != t["stop"]
+        if (b["low"] <= stop) if L else (b["high"] >= stop):
+            return stop, ("trail_stop" if moved else "stop"), ts
+        if (b["high"] >= t["target"]) if L else (b["low"] <= t["target"]):
+            return t["target"], "target", ts
+        if both is not None and ts >= both and (b["close"] > t["entry"]) == L:
+            return float(b["close"]), "shared_target", ts
+        if t1 is not None and not armed and ((b["high"] >= t1) if L else (b["low"] <= t1)):
+            armed = True
+            for c in range(j - k, k - 1, -1):           # the last correction already made before the first target
+                if L and lo[c] == lo[c - k:c + k + 1].min():
+                    stop = max(stop, float(lo[c]) - abs(lo[c]) * 0.0001); break
+                if not L and hi[c] == hi[c - k:c + k + 1].max():
+                    stop = min(stop, float(hi[c]) + abs(hi[c]) * 0.0001); break
+        elif armed and j >= 2 * k:
+            c = j - k                                   # candle confirmed by k candles after it
+            if L and lo[c] == lo[c - k:c + k + 1].min():
+                stop = max(stop, float(lo[c]) - abs(lo[c]) * 0.0001)
+            elif not L and hi[c] == hi[c - k:c + k + 1].max():
+                stop = min(stop, float(hi[c]) + abs(hi[c]) * 0.0001)
+    return None, None, None
+
+
 def find_exit(t):
     """(exit price, reason) once a trade hit its stop / target / session close, else (None, None)."""
     df = candles(t["symbol"], t["kind"], "5m", 300)   # 4.12: was 50 bars (~4h) and missed stop/target hits between runs
@@ -523,18 +578,8 @@ def find_exit(t):
     df = df[df.index > pd.Timestamp(t["opened"])]
     flat_at = session_end(pd.Timestamp(t["opened"])) if t.get("style") == "scalp" else None
     both = shared_hit(t["symbol"], t["side"], pd.Timestamp(t["opened"]), t["entry"]) if SHARED_EXIT and not t.get("old_rules") and flat_at is not None and t["symbol"] in TWINS else None
-    for ts, b in df.iterrows():
-        if flat_at is not None and ts >= flat_at:   # 4.12: scalp = day trade, flat at NY close (TPT: no overnight)
-            return float(b["open"]), "session_close"
-        if t["side"] == "long":
-            if b["low"] <= t["stop"]: return t["stop"], "stop"
-            if b["high"] >= t["target"]: return t["target"], "target"
-        else:
-            if b["high"] >= t["stop"]: return t["stop"], "stop"
-            if b["low"] <= t["target"]: return t["target"], "target"
-        if both is not None and ts >= both and (b["close"] > t["entry"]) == (t["side"] == "long"):
-            return float(b["close"]), "shared_target"
-    return None, None
+    px, why, _ = walk_exit(t, df, flat_at, both)
+    return px, why
 
 
 def manage_shadow(st):
